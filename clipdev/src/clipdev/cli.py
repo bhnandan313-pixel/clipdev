@@ -20,6 +20,7 @@ from .checkpoint import (
 )
 from .config import load_config, write_config
 from .detect import detect_project_config
+from .doctor import render_doctor_report, run_doctor
 from .edits import ApplyResult, apply_patch, has_patch_markers
 from .errors import ClipdevError, GitError
 from .parsers import parse_error_output
@@ -166,6 +167,16 @@ def _parser() -> argparse.ArgumentParser:
 
     diff_command = commands.add_parser("diff", help="Show a checkpoint's changes.")
     diff_command.add_argument("checkpoint_id", nargs="?", type=int)
+
+    doctor_command = commands.add_parser(
+        "doctor",
+        help="Check environment, config, commands, and repo hygiene",
+    )
+    doctor_command.add_argument(
+        "--strict",
+        action="store_true",
+        help="Treat warnings as failures (exit 1)",
+    )
     return parser
 
 
@@ -275,6 +286,13 @@ def _run(args: argparse.Namespace, console: Console, transport: ClipboardTranspo
                 return 1
         return 0
 
+    if args.command == "doctor":
+        try:
+            root = find_repo_root()
+        except ClipdevError:
+            root = Path.cwd()
+        return _cmd_doctor(args, root, console)
+
     root = find_repo_root()
     if args.command == "init":
         return _cmd_init(args, root, console)
@@ -347,6 +365,14 @@ def _undo_for_verification(repo_root: Path, checkpoint_id: int) -> str:
     except ClipdevError as exc:
         raise RuntimeError(str(exc)) from exc
     return f"Rolled back checkpoint {undone_id} ({len(paths)} file(s))."
+
+
+def _cmd_doctor(args: argparse.Namespace, repo_root: Path, console: Console) -> int:
+    report = run_doctor(repo_root)
+    render_doctor_report(report, console)
+    if report.has_failures or (args.strict and report.has_warnings):
+        return 1
+    return 0
 
 
 def _verify_checkpoint(
