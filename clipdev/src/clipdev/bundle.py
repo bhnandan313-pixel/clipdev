@@ -85,6 +85,15 @@ class BundleResult:
     total_bytes: int
 
 
+@dataclass(slots=True)
+class GitDiffResult:
+    diff_text: str
+    safe_paths: list[str]
+    existing_safe_paths: list[str]
+    skipped: list[SkippedFile]
+    label: str
+
+
 def get_exclusion_reason(
     rel_posix: str,
     extra_globs: Sequence[str] = (),
@@ -273,6 +282,168 @@ def _extract_local_imports(
     return []
 
 
+def _validate_git_ref(ref: str) -> str:
+    cleaned = ref.strip()
+    if (
+        not cleaned
+        or cleaned != ref
+        or cleaned.startswith("-")
+        or "\x00" in cleaned
+    ):
+        raise ValueError(f"Invalid git ref: {ref!r}.")
+    return cleaned
+
+
+def _has_symlink_parent(repo_root: Path, rel_posix: str) -> bool:
+    current = repo_root
+    for part in rel_posix.split("/")[:-1]:
+        current = current / part
+        if current.is_symlink():
+            return True
+        if not current.exists():
+            return False
+    return False
+
+
+def collect_git_diff(
+    repo_root: Path,
+    cfg: ClipdevConfig,
+    *,
+    staged: bool = False,
+    ref: str | None = None,
+    filter_paths: Sequence[str] = (),
+) -> GitDiffResult:
+    if staged and ref is not None:
+        raise ValueError("Cannot combine --staged and --ref.")
+
+    base = ["git", "diff", "--no-ext-diff", "--no-color", "--no-renames"]
+    label = "Diff (working tree)"
+    if staged:
+        base.append("--cached")
+        label = "Diff (staged)"
+    elif ref is not None:
+        valid_ref = _validate_git_ref(ref)
+        base.append(valid_ref)
+        label = f"Diff (vs {valid_ref})"
+
+    list_proc = subprocess.run(
+        [*base, "--name-only", "-z"],
+        cwd=repo_root,
+        shell=False,
+        capture_output=True,
+        check=False,
+    )
+    if list_proc.returncode != 0:
+        err = list_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff failed: {err}")
+
+    changed = [
+        entry
+        for entry in list_proc.stdout.decode("utf-8", errors="replace").split("\x00")
+        if entry
+    ]
+
+    skipped: list[SkippedFile] = []
+    if filter_paths:
+        norms: list[str] = []
+        for raw_req in filter_paths:
+            norm = _normalize_requested_path(raw_req, repo_root)
+            if norm is None:
+                skipped.append(SkippedFile(path=raw_req, reason="unsafe path"))
+            else:
+                norms.append(norm)
+        if not norms:
+            return GitDiffResult(
+                diff_text="",
+                safe_paths=[],
+                existing_safe_paths=[],
+                skipped=skipped,
+                label=label,
+            )
+        if "." not in norms:
+            changed = [
+                path
+                for path in changed
+                if any(path == norm or path.startswith(norm + "/") for norm in norms)
+            ]
+
+    safe_paths: list[str] = []
+    existing_safe_paths: list[str] = []
+    chunks: list[str] = []
+    total_diff_bytes = 0
+
+    for rel in changed:
+        reason = get_exclusion_reason(rel, cfg.exclude_globs)
+        if reason is not None:
+            skipped.append(SkippedFile(path=rel, reason=reason))
+            continue
+        if _has_symlink_parent(repo_root, rel):
+            skipped.append(SkippedFile(path=rel, reason="symlink parent"))
+            continue
+
+        checked = _check_safe_existing_file(repo_root, rel)
+        if checked in {"symlink", "symlink parent", "escapes repo root"}:
+            skipped.append(SkippedFile(path=rel, reason=str(checked)))
+            continue
+
+        diff_proc = subprocess.run(
+            [*base, "--", rel],
+            cwd=repo_root,
+            shell=False,
+            capture_output=True,
+            check=False,
+        )
+        if diff_proc.returncode != 0:
+            err = diff_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git diff failed for {rel}: {err}")
+
+        raw_chunk = diff_proc.stdout
+        if not raw_chunk:
+            continue
+        if b"\x00" in raw_chunk:
+            skipped.append(SkippedFile(path=rel, reason="binary diff"))
+            continue
+        if len(raw_chunk) > cfg.max_file_bytes:
+            skipped.append(
+                SkippedFile(
+                    path=rel,
+                    reason=(
+                        f"diff exceeds max_file_bytes "
+                        f"({len(raw_chunk)} > {cfg.max_file_bytes})"
+                    ),
+                )
+            )
+            continue
+        if total_diff_bytes + len(raw_chunk) > cfg.max_bundle_bytes:
+            skipped.append(
+                SkippedFile(
+                    path=rel,
+                    reason=f"diff exceeds max_bundle_bytes ({cfg.max_bundle_bytes})",
+                )
+            )
+            continue
+
+        try:
+            text_chunk = raw_chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            skipped.append(SkippedFile(path=rel, reason="non-utf8 diff"))
+            continue
+
+        chunks.append(text_chunk.rstrip("\n"))
+        total_diff_bytes += len(raw_chunk)
+        safe_paths.append(rel)
+        if not isinstance(checked, str):
+            existing_safe_paths.append(rel)
+
+    return GitDiffResult(
+        diff_text="\n\n".join(chunks),
+        safe_paths=safe_paths,
+        existing_safe_paths=existing_safe_paths,
+        skipped=skipped,
+        label=label,
+    )
+
+
 def list_repo_files(repo_root: Path) -> list[str]:
     proc = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -347,10 +518,13 @@ def build_bundle(
     parsed_error: ParsedError | None = None,
     command_str: str | None = None,
     exit_code: int | None = None,
+    diff_text: str | None = None,
+    diff_label: str = "Diff",
+    pre_skipped: Sequence[SkippedFile] = (),
 ) -> BundleResult:
     repo_files = list_repo_files(repo_root)
     candidates: list[str] = []
-    skipped: list[SkippedFile] = []
+    skipped: list[SkippedFile] = list(pre_skipped)
     seen: set[str] = set()
 
     def push_candidate(path: str) -> None:
@@ -394,6 +568,8 @@ def build_bundle(
                         break
             if extra_imports >= _MAX_AUTO_IMPORTS:
                 break
+    elif diff_text is not None:
+        pass
     else:
         for f in repo_files:
             push_candidate(f)
@@ -471,6 +647,11 @@ def build_bundle(
         sections.append(
             f"{header}\n{excerpt_fence}text\n{parsed_error.excerpt}\n{excerpt_fence}"
         )
+    if diff_text:
+        diff_fence = "`" * max(3, _max_backtick_run(diff_text) + 1)
+        sections.append(
+            f"## {diff_label}\n{diff_fence}diff\n{diff_text.rstrip()}\n{diff_fence}"
+        )
 
     if not requested_paths and repo_files:
         safe_listing = [
@@ -492,6 +673,8 @@ def build_bundle(
     content_backtick_runs.extend(_max_backtick_run(file.content) for file in included)
     if parsed_error is not None:
         content_backtick_runs.append(_max_backtick_run(parsed_error.excerpt))
+    if diff_text is not None:
+        content_backtick_runs.append(_max_backtick_run(diff_text))
     outer_len = max(5, max(content_backtick_runs, default=0) + 1)
     instructions = _format_output_instructions(outer_len)
 

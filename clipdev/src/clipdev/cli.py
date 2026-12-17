@@ -7,11 +7,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from rich.console import Console
+from rich.table import Table
 
-from .bundle import build_bundle, deliver_bundle
+from .bundle import build_bundle, collect_git_diff, deliver_bundle
 from .checkpoint import (
+    diff_checkpoint,
     find_repo_root,
     gc_checkpoints,
+    list_checkpoints,
     repository_lock,
     undo_checkpoint,
 )
@@ -28,6 +31,7 @@ from .transport import (
     TransportUnavailableError,
     has_clipdev_fence,
 )
+from .verify import VerifyOutcome, run_post_apply_verification
 
 
 def _positive_float(value: str) -> float:
@@ -75,10 +79,30 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow whole-file replacements that remove more than 60% of a file.",
     )
+    apply_command.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run the configured check after applying the patch.",
+    )
+    apply_command.add_argument(
+        "--verify-target", choices=("build", "test", "lint"), default="test"
+    )
+    apply_command.add_argument("--rollback-on-fail", action="store_true")
 
     watch_command = commands.add_parser("watch", help="Watch the clipboard for patches.")
     watch_command.add_argument("--interval", type=_positive_float, default=0.3)
     watch_command.add_argument("--allow-shrink", action="store_true")
+    watch_command.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run the configured check after applying each patch.",
+    )
+    watch_command.add_argument(
+        "--verify-target", choices=("build", "test", "lint"), default="test"
+    )
+    watch_command.add_argument("--rollback-on-fail", action="store_true")
 
     undo_command = commands.add_parser("undo", help="Safely undo a Clipdev checkpoint.")
     undo_command.add_argument("--id", type=_positive_int)
@@ -107,6 +131,13 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="Write prompt to file instead of clipboard",
     )
+    pack_command.add_argument(
+        "--diff", action="store_true", help="Bundle a Git diff instead of full context."
+    )
+    pack_command.add_argument(
+        "--staged", action="store_true", help="Use the staged diff with --diff."
+    )
+    pack_command.add_argument("--ref", help="Compare against a Git ref with --diff.")
 
     fix_command = commands.add_parser(
         "fix", help="Run build/test/lint and pack errors on failure"
@@ -129,6 +160,12 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="Override command (place clipdev flags before --cmd)",
     )
+
+    log_command = commands.add_parser("log", help="List Clipdev checkpoints.")
+    log_command.add_argument("--limit", type=_nonnegative_int, default=20)
+
+    diff_command = commands.add_parser("diff", help="Show a checkpoint's changes.")
+    diff_command.add_argument("checkpoint_id", nargs="?", type=int)
     return parser
 
 
@@ -171,6 +208,9 @@ def _watch(
     cwd: Path | None = None,
     console: Console | None = None,
     sleep_fn=None,
+    verify_override: bool | None = None,
+    verify_target: str = "test",
+    rollback_on_fail: bool = False,
 ) -> None:
     console = console or Console()
     tracked = (
@@ -202,6 +242,15 @@ def _watch(
             console.print(f"[red]Patch rejected:[/red] {exc}")
             continue
         _print_apply_result(console, result)
+        if result.checkpoint_id is not None:
+            _verify_checkpoint(
+                result.checkpoint_id,
+                cwd or find_repo_root(),
+                verify_override=verify_override,
+                verify_target=verify_target,
+                rollback_on_fail=rollback_on_fail,
+                console=console,
+            )
 
 
 def _run(args: argparse.Namespace, console: Console, transport: ClipboardTransport) -> int:
@@ -213,6 +262,17 @@ def _run(args: argparse.Namespace, console: Console, transport: ClipboardTranspo
             dry_run=args.dry_run,
         )
         _print_apply_result(console, result)
+        if result.checkpoint_id is not None:
+            outcome = _verify_checkpoint(
+                result.checkpoint_id,
+                find_repo_root(),
+                verify_override=args.verify,
+                verify_target=args.verify_target,
+                rollback_on_fail=args.rollback_on_fail,
+                console=console,
+            )
+            if not outcome.ok:
+                return 1
         return 0
 
     root = find_repo_root()
@@ -230,6 +290,9 @@ def _run(args: argparse.Namespace, console: Console, transport: ClipboardTranspo
                 allow_shrink=args.allow_shrink,
                 cwd=root,
                 console=console,
+                verify_override=args.verify,
+                verify_target=args.verify_target,
+                rollback_on_fail=args.rollback_on_fail,
             )
         except KeyboardInterrupt:
             console.print("\n[dim]Stopped watching.[/dim]")
@@ -251,7 +314,60 @@ def _run(args: argparse.Namespace, console: Console, transport: ClipboardTranspo
             else "No checkpoints needed pruning."
         )
         return 0
+    if args.command == "log":
+        checkpoints = list_checkpoints(root, limit=args.limit)
+        if not checkpoints:
+            console.print("No checkpoints found.")
+            return 0
+        table = Table(title="Clipdev checkpoints")
+        table.add_column("ID", justify="right")
+        table.add_column("Timestamp")
+        table.add_column("Files", justify="right")
+        table.add_column("Paths")
+        for checkpoint in checkpoints:
+            table.add_row(
+                str(checkpoint.id),
+                checkpoint.timestamp or "",
+                str(checkpoint.file_count),
+                ", ".join(checkpoint.paths),
+            )
+        console.print(table)
+        return 0
+    if args.command == "diff":
+        text = diff_checkpoint(root, args.checkpoint_id)
+        console.print(text, markup=False) if text else console.print("No differences.")
+        return 0
     raise GitError(f"Unsupported command: {args.command}")
+
+
+def _undo_for_verification(repo_root: Path, checkpoint_id: int) -> str:
+    try:
+        with repository_lock(repo_root):
+            undone_id, paths = undo_checkpoint(repo_root, checkpoint_id)
+    except ClipdevError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return f"Rolled back checkpoint {undone_id} ({len(paths)} file(s))."
+
+
+def _verify_checkpoint(
+    checkpoint_id: int,
+    repo_root: Path,
+    *,
+    verify_override: bool | None,
+    verify_target: str,
+    rollback_on_fail: bool,
+    console: Console,
+) -> VerifyOutcome:
+    cfg = load_config(repo_root)
+    return run_post_apply_verification(
+        repo_root,
+        cfg,
+        target=verify_target,
+        verify_override=verify_override,
+        rollback_on_fail=rollback_on_fail,
+        rollback_fn=lambda: _undo_for_verification(repo_root, checkpoint_id),
+        console=console,
+    )
 
 
 def _cmd_init(args: argparse.Namespace, repo_root: Path, console: Console) -> int:
@@ -267,12 +383,42 @@ def _cmd_init(args: argparse.Namespace, repo_root: Path, console: Console) -> in
 
 def _cmd_pack(args: argparse.Namespace, repo_root: Path, console: Console) -> int:
     try:
+        if (args.staged or args.ref is not None) and not args.diff:
+            raise ValueError("--staged and --ref require --diff.")
         cfg = load_config(repo_root)
+        requested_paths = args.paths
+        diff_text = None
+        diff_label = "Diff"
+        pre_skipped = ()
+        task = args.task
+        if args.diff:
+            diff_res = collect_git_diff(
+                repo_root,
+                cfg,
+                staged=args.staged,
+                ref=args.ref,
+                filter_paths=args.paths,
+            )
+            if not diff_res.diff_text:
+                if diff_res.skipped:
+                    for skipped in diff_res.skipped:
+                        console.print(f"[yellow]Skipped {skipped.path}:[/yellow] {skipped.reason}")
+                    return 1
+                console.print("No changes found in git diff.")
+                return 0
+            requested_paths = diff_res.existing_safe_paths
+            diff_text = diff_res.diff_text
+            diff_label = diff_res.label
+            pre_skipped = diff_res.skipped
+            task = task or "Review the diff and suggest or apply improvements."
         bundle = build_bundle(
             repo_root,
             cfg,
-            requested_paths=args.paths,
-            task=args.task,
+            requested_paths=requested_paths,
+            task=task,
+            diff_text=diff_text,
+            diff_label=diff_label,
+            pre_skipped=pre_skipped,
         )
         deliver_bundle(
             bundle,
@@ -361,6 +507,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return _run(args, console, transport)
     except ClipdevError as exc:
+        console.print(f"[red]Error:[/red] {exc}", stderr=True)
+        return 1
+    except ValueError as exc:
         console.print(f"[red]Error:[/red] {exc}", stderr=True)
         return 1
     except OSError as exc:

@@ -1,4 +1,5 @@
 import contextlib
+import difflib
 import hashlib
 import json
 import os
@@ -7,11 +8,20 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from .errors import GitError, LockError
 from .fileops import atomic_unlink, atomic_write
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointInfo:
+    id: int
+    timestamp: str | None
+    file_count: int
+    paths: list[str]
 
 
 def _git(
@@ -348,3 +358,97 @@ def gc_checkpoints(root: Path, keep: int = 50) -> list[int]:
         remove_checkpoint(root, checkpoint_id)
         removed.append(checkpoint_id)
     return removed
+
+
+def list_checkpoints(repo_root: Path, *, limit: int = 20) -> list[CheckpointInfo]:
+    if limit < 0:
+        raise ValueError("Checkpoint limit must be zero or greater.")
+    manifests = sorted(
+        _load_manifests(repo_root),
+        key=lambda item: int(item["id"]),
+        reverse=True,
+    )
+    checkpoints = []
+    for manifest in manifests[:limit]:
+        paths = []
+        for entry in manifest["paths"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                raise GitError(
+                    f"Checkpoint {manifest['id']} contains an invalid path entry."
+                )
+            paths.append(entry["path"])
+        timestamp = manifest.get("timestamp")
+        checkpoints.append(
+            CheckpointInfo(
+                id=int(manifest["id"]),
+                timestamp=timestamp if isinstance(timestamp, str) else None,
+                file_count=len(paths),
+                paths=paths,
+            )
+        )
+    return checkpoints
+
+
+def diff_checkpoint(
+    repo_root: Path, checkpoint_id: int | str | None = None
+) -> str:
+    manifests = _load_manifests(repo_root)
+    if checkpoint_id is None:
+        if not manifests:
+            raise GitError("No checkpoints found.")
+        manifest = max(manifests, key=lambda item: int(item["id"]))
+    else:
+        try:
+            numeric_id = int(checkpoint_id)
+        except (TypeError, ValueError) as exc:
+            raise GitError(f"Invalid checkpoint ID: {checkpoint_id!r}.") from exc
+        manifest = next(
+            (item for item in manifests if int(item["id"]) == numeric_id), None
+        )
+        if manifest is None:
+            raise GitError(f"Checkpoint {numeric_id} does not exist.")
+
+    output: list[str] = []
+    for entry in manifest["paths"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise GitError(
+                f"Checkpoint {manifest['id']} contains an invalid path entry."
+            )
+        relative = entry["path"]
+        path = _safe_manifest_path(repo_root, relative)
+        before_existed = entry.get("before_existed")
+        if not isinstance(before_existed, bool):
+            raise GitError(
+                f"Checkpoint {manifest['id']} has invalid prior state for {relative!r}."
+            )
+        if before_existed:
+            blob = entry.get("before_blob")
+            if not isinstance(blob, str):
+                raise GitError(
+                    f"Checkpoint {manifest['id']} is missing the prior blob for "
+                    f"{relative!r}."
+                )
+            before_bytes = _git(repo_root, "cat-file", "blob", blob).stdout
+        else:
+            before_bytes = b""
+
+        after_existed, after_bytes, _ = _current_state(path)
+        if after_bytes is None:
+            after_bytes = b""
+        try:
+            before_text = before_bytes.decode("utf-8")
+            after_text = after_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GitError(
+                f"Cannot display a text diff for non-UTF-8 checkpoint path "
+                f"{relative!r}."
+            ) from exc
+
+        diff_lines = difflib.unified_diff(
+            before_text.splitlines(keepends=True),
+            after_text.splitlines(keepends=True),
+            fromfile=f"a/{relative}" if before_existed else "/dev/null",
+            tofile=f"b/{relative}" if after_existed else "/dev/null",
+        )
+        output.extend(diff_lines)
+    return "".join(output)
