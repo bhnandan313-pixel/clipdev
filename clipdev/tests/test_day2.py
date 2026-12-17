@@ -399,3 +399,62 @@ def test_init_pack_and_fix_cli_commands(tmp_path: Path, monkeypatch: pytest.Monk
     assert cli.main(
         ["fix", "--cmd", sys.executable, "-c", "raise SystemExit(0)"]
     ) == 0
+
+
+def test_fix_bundle_includes_local_imports_and_blocks_secret_import(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "calc.py").write_text(
+        "def add(a, b):\n    return a - b\n", encoding="utf-8"
+    )
+    (repo / "secrets.py").write_text(
+        "API_KEY = 'DO_NOT_LEAK'\n", encoding="utf-8"
+    )
+    (repo / "test_calc.py").write_text(
+        "from calc import add\n"
+        "import secrets\n"
+        "assert add(2, 3) == 5, 'wrong sum'\n",
+        encoding="utf-8",
+    )
+    (repo / "src").mkdir()
+    (repo / "src" / "math.ts").write_text(
+        "export const add = (a: number, b: number) => a - b;\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "app.ts").write_text(
+        "import { add } from './math';\nconsole.log(add(1, 2));\n",
+        encoding="utf-8",
+    )
+    _git(
+        repo,
+        "add",
+        "-f",
+        "calc.py",
+        "secrets.py",
+        "test_calc.py",
+        "src/math.ts",
+        "src/app.ts",
+    )
+
+    res = run_command([sys.executable, "test_calc.py"], repo)
+    assert not res.ok
+    parsed = parse_error_output(res.output, repo, project_type="python")
+    bundle = build_bundle(
+        repo, ClipdevConfig(project_type="python"), parsed_error=parsed
+    )
+    included = {f.path for f in bundle.included}
+    assert "test_calc.py" in included
+    assert "calc.py" in included
+    assert "secrets.py" not in included
+    assert "DO_NOT_LEAK" not in bundle.prompt
+    assert "Never use empty `SEARCH` on an existing file" in bundle.prompt
+
+    ts_parsed = parse_error_output(
+        "src/app.ts(2,1): error TS2304: fail\n", repo, project_type="node"
+    )
+    ts_bundle = build_bundle(
+        repo, ClipdevConfig(project_type="node"), parsed_error=ts_parsed
+    )
+    ts_included = {f.path for f in ts_bundle.included}
+    assert {"src/app.ts", "src/math.ts"} <= ts_included

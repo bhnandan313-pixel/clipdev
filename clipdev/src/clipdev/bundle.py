@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import fnmatch
+import posixpath
 import re
 import subprocess
 from collections.abc import Callable, Sequence
@@ -52,6 +54,13 @@ EXCLUDED_DIRS: frozenset[str] = frozenset(
         "coverage",
     }
 )
+
+_JS_IMPORT_RE = re.compile(
+    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
+    r"""|require\(\s*['"](\.[^'"]+)['"]\s*\)"""
+)
+
+_MAX_AUTO_IMPORTS = 10
 
 
 @dataclass(slots=True)
@@ -137,6 +146,133 @@ def _check_safe_existing_file(repo_root: Path, rel_posix: str) -> Path | str:
     return target
 
 
+def _python_import_candidates(
+    source: str,
+    rel_posix: str,
+    repo_files_set: set[str],
+) -> list[str]:
+    try:
+        tree = ast.parse(source, filename=rel_posix)
+    except (SyntaxError, ValueError):
+        return []
+
+    base_dir = Path(rel_posix).parent
+    found: list[str] = []
+
+    def try_module_parts(parts: list[str], root_dir: Path | None) -> None:
+        clean = [p for p in parts if p]
+        if not clean or any(p in {".", ".."} for p in clean):
+            return
+        prefixes: list[Path] = []
+        if root_dir is not None:
+            prefixes.append(root_dir)
+        else:
+            prefixes.extend([Path("."), Path("src")])
+            if base_dir != Path("."):
+                prefixes.append(base_dir)
+        for prefix in prefixes:
+            mod_path = prefix.joinpath(*clean)
+            for candidate in (
+                mod_path.with_suffix(".py").as_posix(),
+                (mod_path / "__init__.py").as_posix(),
+            ):
+                if candidate in repo_files_set and candidate not in found:
+                    found.append(candidate)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                try_module_parts(alias.name.split("."), None)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                anchor: Path | None = base_dir
+                for _ in range(node.level - 1):
+                    if anchor == Path("."):
+                        anchor = None
+                        break
+                    anchor = anchor.parent
+                if anchor is None:
+                    continue
+                mod_parts = node.module.split(".") if node.module else []
+                if mod_parts:
+                    try_module_parts(mod_parts, anchor)
+                for alias in node.names:
+                    if alias.name != "*":
+                        try_module_parts([*mod_parts, alias.name], anchor)
+            elif node.module:
+                mod_parts = node.module.split(".")
+                try_module_parts(mod_parts, None)
+                for alias in node.names:
+                    if alias.name != "*":
+                        try_module_parts([*mod_parts, alias.name], None)
+
+    return found
+
+
+def _js_import_candidates(
+    source: str,
+    rel_posix: str,
+    repo_files_set: set[str],
+) -> list[str]:
+    base_dir = Path(rel_posix).parent
+    found: list[str] = []
+    exts = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+
+    for match in _JS_IMPORT_RE.finditer(source):
+        spec = match.group(1) or match.group(2)
+        if not spec:
+            continue
+        norm_base = posixpath.normpath(
+            spec if base_dir == Path(".") else f"{base_dir.as_posix()}/{spec}"
+        )
+        parts = norm_base.split("/")
+        if norm_base.startswith("/") or ".." in parts:
+            continue
+        possible = [norm_base]
+        if not Path(norm_base).suffix:
+            for ext in exts:
+                possible.append(norm_base + ext)
+            for ext in exts:
+                possible.append(f"{norm_base}/index{ext}")
+        for candidate in possible:
+            if candidate in repo_files_set and candidate not in found:
+                found.append(candidate)
+
+    return found
+
+
+def _extract_local_imports(
+    repo_root: Path,
+    rel_posix: str,
+    repo_files_set: set[str],
+    cfg: ClipdevConfig,
+) -> list[str]:
+    if get_exclusion_reason(rel_posix, cfg.exclude_globs) is not None:
+        return []
+    checked = _check_safe_existing_file(repo_root, rel_posix)
+    if isinstance(checked, str):
+        return []
+    try:
+        if checked.stat().st_size > cfg.max_file_bytes:
+            return []
+        raw = checked.read_bytes()
+    except OSError:
+        return []
+    if b"\x00" in raw:
+        return []
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+
+    suffix = Path(rel_posix).suffix.lower()
+    if suffix == ".py":
+        return _python_import_candidates(text, rel_posix, repo_files_set)
+    if suffix in {".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"}:
+        return _js_import_candidates(text, rel_posix, repo_files_set)
+    return []
+
+
 def list_repo_files(repo_root: Path) -> list[str]:
     proc = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -185,10 +321,15 @@ def _format_output_instructions(outer_len: int) -> str:
         "Do not emit any other `clipdev` fence anywhere in your reply.\n"
         "- Inside that outer block, put NO `# ` prefix before file paths and NO blank "
         "line between a file path and its marker line.\n"
-        "- For edits to existing files (or empty SEARCH for a new file), write the "
+        "- For edits to existing files, write the "
         "bare relative POSIX path on its own line, then immediately the exact "
         "7-character markers `<<<<<<< SEARCH`, `=======`, and `>>>>>>> REPLACE` "
         "(no spaces between angle brackets, exact original text, no fuzzy edits).\n"
+        "- Only emit `SEARCH/REPLACE` or `whole` edits for existing files whose "
+        "full contents appear in `## Files` above. Never use empty `SEARCH` on an "
+        "existing file—empty `SEARCH` is ONLY for creating brand-new files. If you "
+        "need another existing file first, ask for it outside the patch block "
+        "instead of guessing.\n"
         "- For new files or full rewrites, write the bare relative POSIX path on its "
         "own line, then immediately a `whole` fenced block whose backtick count is "
         "strictly larger than any backtick run inside that file (at least 4 backticks "
@@ -238,8 +379,21 @@ def build_bundle(
                 else:
                     push_candidate(norm)
     elif parsed_error is not None:
+        repo_files_set = set(repo_files)
         for ref in parsed_error.refs:
             push_candidate(ref.path)
+        extra_imports = 0
+        for ref in parsed_error.refs:
+            for imp_path in _extract_local_imports(
+                repo_root, ref.path, repo_files_set, cfg
+            ):
+                if imp_path not in seen:
+                    push_candidate(imp_path)
+                    extra_imports += 1
+                    if extra_imports >= _MAX_AUTO_IMPORTS:
+                        break
+            if extra_imports >= _MAX_AUTO_IMPORTS:
+                break
     else:
         for f in repo_files:
             push_candidate(f)
@@ -318,10 +472,10 @@ def build_bundle(
             f"{header}\n{excerpt_fence}text\n{parsed_error.excerpt}\n{excerpt_fence}"
         )
 
-    if not requested_paths and parsed_error is None and repo_files:
+    if not requested_paths and repo_files:
         safe_listing = [
             f for f in repo_files if get_exclusion_reason(f, cfg.exclude_globs) is None
-        ]
+        ][:200]
         if safe_listing:
             sections.append("## Repository files\n" + "\n".join(safe_listing))
 
