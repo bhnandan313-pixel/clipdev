@@ -8,10 +8,16 @@ version = "0.1.0"
 description = "Local chat-to-repo coding loop for any build system"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
 dependencies = [
     "pyperclip>=1.11.0",
     "rich>=15.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/bhnandan313-pixel/clipdev"
+Repository = "https://github.com/bhnandan313-pixel/clipdev"
+Issues = "https://github.com/bhnandan313-pixel/clipdev/issues"
 
 [project.scripts]
 clipdev = "clipdev.cli:main"

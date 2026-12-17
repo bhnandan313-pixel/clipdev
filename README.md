@@ -54,14 +54,14 @@ Instead of manually copying files, pasting error logs, and carefully applying ed
 **Windows (PowerShell):**
 ```powershell
 git clone https://github.com/bhnandan313-pixel/clipdev.git
-cd clipdev\clipdev
+cd clipdev
 uv tool install --editable .
 ```
 
 **macOS / Linux:**
 ```bash
 git clone https://github.com/bhnandan313-pixel/clipdev.git
-cd clipdev/clipdev
+cd clipdev
 uv tool install --editable .
 ```
 
