@@ -164,6 +164,20 @@ clipdev gc
 | `clipdev diff [ID]` | Show unified diff for a checkpoint. |
 | `clipdev undo [--id ID]` | Safely revert a checkpoint without touching unrelated edits. |
 | `clipdev gc` | Prune old checkpoints. |
+| `clipdev mcp` | Run the experimental MCP sidecar (install the optional `mcp` extra first). |
+
+### Experimental MCP sidecar
+
+Install the optional MCP dependencies with `uv tool install --editable ".[mcp]" --force`,
+then run `clipdev mcp` for stdio transport. MCP tools can read repository files,
+apply approved patches, run only the commands configured in `.clipdev.toml`, and
+undo Clipdev checkpoints. The stdio transport uses TTY approval by default; GUI
+hosts without a controlling terminal can opt into `--approval host`, which
+auto-approves tool actions and should only be used with a trusted host.
+
+For HTTP transport, use `clipdev mcp --transport http`. It binds to loopback by
+default and prints a bearer token to stderr. Remote binds require the explicit
+`--allow-remote-bind` flag.
 
 ---
 

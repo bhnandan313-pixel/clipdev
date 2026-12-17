@@ -177,6 +177,20 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Treat warnings as failures (exit 1)",
     )
+
+    mcp_command = commands.add_parser("mcp", help="Run the optional MCP sidecar server.")
+    mcp_command.add_argument("--transport", choices=("stdio", "http"), default="stdio")
+    mcp_command.add_argument("--host", default="127.0.0.1")
+    mcp_command.add_argument("--port", type=int, default=8765)
+    mcp_command.add_argument("--allowed-host", action="append", default=[])
+    mcp_command.add_argument("--allow-remote-bind", action="store_true")
+    mcp_command.add_argument(
+        "--approval", choices=("terminal", "tty", "host"), default=None
+    )
+    mcp_command.add_argument("--lock-test", action="append", default=[])
+    mcp_command.add_argument("--allow-protected", action="store_true")
+    mcp_command.add_argument("--idle-timeout", type=_nonnegative_int, default=1800)
+    mcp_command.add_argument("--approval-timeout", type=_positive_int, default=120)
     return parser
 
 
@@ -265,6 +279,28 @@ def _watch(
 
 
 def _run(args: argparse.Namespace, console: Console, transport: ClipboardTransport) -> int:
+    if args.command == "mcp":
+        from .mcp_server import McpServerOptions, run_mcp_server
+
+        approval = args.approval or (
+            "terminal" if args.transport == "http" else "tty"
+        )
+        return run_mcp_server(
+            McpServerOptions(
+                repo_root=find_repo_root(),
+                transport=args.transport,
+                host=args.host,
+                port=args.port,
+                allowed_hosts=tuple(args.allowed_host),
+                allow_remote_bind=args.allow_remote_bind,
+                approval=approval,
+                locked_tests=tuple(args.lock_test),
+                allow_protected=args.allow_protected,
+                idle_timeout=args.idle_timeout,
+                approval_timeout=args.approval_timeout,
+            )
+        )
+
     if args.command == "apply":
         text = _read_patch(args, transport)
         result = apply_patch(
