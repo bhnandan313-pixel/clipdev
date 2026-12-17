@@ -23,6 +23,7 @@ REPLACE_CLOSE = ">>>>>>> REPLACE"
 PROMPT_SENTINEL = "<!-- clipdev:prompt -->"
 WHOLE_OPEN = re.compile(r"^(`{3,})whole[ \t]*$")
 WHOLE_LIKE = re.compile(r"^`+.*\bwhole\b", re.IGNORECASE)
+CLIPDEV_FENCE_RE = re.compile(r"^(`{3,})clipdev[ \t]*$")
 ELISION_DESCRIPTION = re.compile(
     r"\b(?:existing code|rest unchanged|omitted|unchanged|elided|not shown)\b",
     re.IGNORECASE,
@@ -104,10 +105,45 @@ def _path_line(lines: list[str], index: int, block_number: int) -> str:
     return value
 
 
+def unwrap_clipdev_envelope(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.lstrip().startswith(PROMPT_SENTINEL):
+        return normalized
+
+    lines = normalized.splitlines(keepends=True)
+    open_len: int | None = None
+    start_idx: int | None = None
+    blocks: list[str] = []
+
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.rstrip("\n")
+        if open_len is None:
+            match = CLIPDEV_FENCE_RE.match(line)
+            if match:
+                open_len = len(match.group(1))
+                start_idx = idx + 1
+        elif re.fullmatch(rf"`{{{open_len}}}[ \t]*", line):
+            assert start_idx is not None
+            blocks.append("".join(lines[start_idx:idx]))
+            open_len = None
+            start_idx = None
+
+    if open_len is not None:
+        raise PatchError("Unclosed `clipdev` outer fence (reply appears truncated).")
+    if len(blocks) > 1:
+        raise PatchError(
+            f"Found {len(blocks)} `clipdev` outer fences; expected at most 1."
+        )
+    if len(blocks) == 1:
+        return blocks[0]
+    return text
+
+
 def parse_patch(text: str) -> PatchDocument:
     if text.strip().startswith(PROMPT_SENTINEL):
         return PatchDocument((), ignored=True)
 
+    text = unwrap_clipdev_envelope(text)
     normalized = text.replace("\r\n", "\n")
     lines = normalized.split("\n")
     blocks: list[PatchBlock] = []

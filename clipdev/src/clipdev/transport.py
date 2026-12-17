@@ -1,9 +1,17 @@
 import hashlib
+import re
 from typing import Protocol
 
 import pyperclip
 
 from .errors import ClipdevError
+
+CLIPDEV_FENCE_LINE_RE = re.compile(r"^(`{3,})clipdev[ \t]*$", re.MULTILINE)
+
+
+def has_clipdev_fence(text: str) -> bool:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return CLIPDEV_FENCE_LINE_RE.search(normalized) is not None
 
 
 class TransportUnavailableError(ClipdevError):

@@ -8,18 +8,25 @@ from pathlib import Path
 
 from rich.console import Console
 
+from .bundle import build_bundle, deliver_bundle
 from .checkpoint import (
     find_repo_root,
     gc_checkpoints,
     repository_lock,
     undo_checkpoint,
 )
+from .config import load_config, write_config
+from .detect import detect_project_config
 from .edits import ApplyResult, apply_patch, has_patch_markers
 from .errors import ClipdevError, GitError
+from .parsers import parse_error_output
+from .runner import run_command
 from .transport import (
     ClipboardTransport,
     PyperclipTransport,
     TrackedClipboardTransport,
+    TransportUnavailableError,
+    has_clipdev_fence,
 )
 
 
@@ -79,6 +86,49 @@ def _parser() -> argparse.ArgumentParser:
 
     gc_command = commands.add_parser("gc", help="Remove old Clipdev checkpoints.")
     gc_command.add_argument("--keep", type=_nonnegative_int, default=50)
+
+    init_command = commands.add_parser(
+        "init", help="Detect stack and write .clipdev.toml"
+    )
+    init_command.add_argument(
+        "--force", action="store_true", help="Overwrite existing .clipdev.toml"
+    )
+
+    pack_command = commands.add_parser(
+        "pack", help="Bundle files into a clipboard prompt"
+    )
+    pack_command.add_argument("paths", nargs="*", help="Files or directories to include")
+    pack_command.add_argument("--task", default=None, help="Task description for the assistant")
+    pack_command.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
+    pack_command.add_argument("--dry-run", action="store_true", help="Show manifest only")
+    pack_command.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Write prompt to file instead of clipboard",
+    )
+
+    fix_command = commands.add_parser(
+        "fix", help="Run build/test/lint and pack errors on failure"
+    )
+    fix_command.add_argument(
+        "--target", choices=("build", "test", "lint"), default="test"
+    )
+    fix_command.add_argument("--task", default=None, help="Optional extra guidance")
+    fix_command.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
+    fix_command.add_argument("--dry-run", action="store_true", help="Show manifest only")
+    fix_command.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Write prompt to file instead of clipboard",
+    )
+    fix_command.add_argument(
+        "--cmd",
+        nargs=argparse.REMAINDER,
+        default=None,
+        help="Override command (place clipdev flags before --cmd)",
+    )
     return parser
 
 
@@ -144,7 +194,7 @@ def _watch(
         last_seen_sha256 = digest
         if digest in tracked.written_hashes:
             continue
-        if not has_patch_markers(text):
+        if not has_patch_markers(text) and not has_clipdev_fence(text):
             continue
         try:
             result = apply_patch(text, cwd=cwd, allow_shrink=allow_shrink)
@@ -166,6 +216,12 @@ def _run(args: argparse.Namespace, console: Console, transport: ClipboardTranspo
         return 0
 
     root = find_repo_root()
+    if args.command == "init":
+        return _cmd_init(args, root, console)
+    if args.command == "pack":
+        return _cmd_pack(args, root, console)
+    if args.command == "fix":
+        return _cmd_fix(args, root, console)
     if args.command == "watch":
         try:
             _watch(
@@ -196,6 +252,105 @@ def _run(args: argparse.Namespace, console: Console, transport: ClipboardTranspo
         )
         return 0
     raise GitError(f"Unsupported command: {args.command}")
+
+
+def _cmd_init(args: argparse.Namespace, repo_root: Path, console: Console) -> int:
+    cfg = detect_project_config(repo_root)
+    try:
+        path = write_config(repo_root, cfg, force=args.force)
+    except FileExistsError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
+    console.print(f"[green]Wrote {path} (project_type={cfg.project_type})[/green]")
+    return 0
+
+
+def _cmd_pack(args: argparse.Namespace, repo_root: Path, console: Console) -> int:
+    try:
+        cfg = load_config(repo_root)
+        bundle = build_bundle(
+            repo_root,
+            cfg,
+            requested_paths=args.paths,
+            task=args.task,
+        )
+        deliver_bundle(
+            bundle,
+            console=console,
+            yes=args.yes,
+            dry_run=args.dry_run,
+            out_path=args.out,
+        )
+    except (ValueError, RuntimeError, TransportUnavailableError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
+    return 0
+
+
+def _cmd_fix(args: argparse.Namespace, repo_root: Path, console: Console) -> int:
+    try:
+        cfg = load_config(repo_root)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
+
+    if args.cmd is not None:
+        cmd = list(args.cmd)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+    else:
+        cmd = {
+            "build": cfg.build_cmd,
+            "test": cfg.test_cmd,
+            "lint": cfg.lint_cmd,
+        }[args.target]
+
+    if not cmd:
+        console.print(
+            f"[red]No command configured for target '{args.target}'. "
+            "Run 'clipdev init' or pass --cmd.[/red]"
+        )
+        return 1
+
+    result = run_command(cmd, cwd=repo_root)
+    if result.not_found or result.error and not result.timed_out:
+        console.print(f"[red]{result.error}[/red]")
+        return 1
+
+    if result.ok:
+        console.print(f"[green]PASS ({result.duration_s:.2f}s): {' '.join(cmd)}[/green]")
+        return 0
+
+    console.print(
+        f"[yellow]FAIL (exit={result.exit_code}, {result.duration_s:.2f}s): "
+        f"{' '.join(cmd)}[/yellow]"
+    )
+    parsed = parse_error_output(
+        result.output,
+        repo_root,
+        project_type=cfg.project_type,
+        max_error_lines=cfg.max_error_lines,
+    )
+    try:
+        bundle = build_bundle(
+            repo_root,
+            cfg,
+            task=args.task or f"Fix the failing `{args.target}` command.",
+            parsed_error=parsed,
+            command_str=" ".join(cmd),
+            exit_code=result.exit_code,
+        )
+        deliver_bundle(
+            bundle,
+            console=console,
+            yes=args.yes,
+            dry_run=args.dry_run,
+            out_path=args.out,
+        )
+    except (ValueError, RuntimeError, TransportUnavailableError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
